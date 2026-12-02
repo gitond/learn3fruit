@@ -144,7 +144,7 @@ class Track {
 
     // Temporal evidence & history (bounded sliding window of 5 observations max)
     this.history = [initialObservation];
-    this.categoryHistory = new Set([initialObservation.category]);
+    this.categoryHistory = { [initialObservation.category]: 1 };
     this.currentCategory = initialObservation.category;
 
     // Detection metadata & track history tracker
@@ -170,7 +170,8 @@ class Track {
       this.history.shift();
     }
 
-    this.categoryHistory.add(observation.category);
+    // Manipulating cateogry data
+    this.categoryHistory[observation.category] = (this.categoryHistory[observation.category] || 0) + 1; // Every time an observation is added, its category's count increases by one. A previously unseen category starts at 1.
     this.currentCategory = observation.category;
 
     this.center = { ...observation.center };
@@ -224,7 +225,7 @@ class Track {
    * @returns {boolean}
    */
   hasCategoryInHistory(targetCategory) {
-    return this.categoryHistory.has(targetCategory);
+    return Object.hasOwn(this.categoryHistory, targetCategory);
   }
 }
 
