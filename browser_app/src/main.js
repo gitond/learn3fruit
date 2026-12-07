@@ -89,9 +89,12 @@ const TRACKER_CONFIG = {
   MISSING_FRAMES_LIMIT: 5,    // Consecutive missed frames before marking DELETED
 
   // Matching thresholds (in pixel space)
-  LOOSE_MATCH_DISTANCE_PX: 40,   // Standard match threshold for category matches/flip-flops
-  TIGHT_MATCH_DISTANCE_PX: 15,   // Strict threshold for mismatched categories without flip-flop history
-  BACKUP_MATCH_DISTANCE_PX: 60   // Velocity-direction alignment fallback threshold
+  LOOSE_MATCH_DISTANCE_PX: 40,    // Standard match threshold for category matches/flip-flops
+  TIGHT_MATCH_DISTANCE_PX: 15,    // Strict threshold for mismatched categories without flip-flop history
+  BACKUP_MATCH_DISTANCE_PX: 60,   // Velocity-direction alignment fallback threshold
+
+  // Scene context
+  MIN_SCENE_ACTIVITY_SAMPLES: Math.ceil(TARGET_SAMPLING_FPS / 2)    // Require ½ s of measurements before starting to build scene context
 };
 
 /**
@@ -1163,6 +1166,59 @@ class InsDetTracker {
   constructor() {
     /** @type {Track[]} */
     this.tracks = [];
+
+    /** @type {Object} */
+    this.sceneContext = {
+      averageConfirmedTrackCount: 0,
+      confirmedTrackCountSamples: 0
+    };
+  }
+
+  /*
+   * Updates the running average of confirmed object population
+   * using the current post-lifecycle track states.
+   *
+   * Zero-track samples are excluded.
+   */
+  updateSceneContext() {
+    const confirmedTrackCount = this.tracks.filter(track =>
+      track.hasBeenConfirmed && (
+        track.status === TrackStatus.CONFIRMED ||
+        track.status === TrackStatus.TEMPORARILY_MISSING
+      )
+    ).length;
+
+    // Ignore samples where no confirmed objects are present
+    if (confirmedTrackCount === 0) {
+      return;
+    }
+
+    const { averageConfirmedTrackCount, confirmedTrackCountSamples } = this.sceneContext;
+
+    const updatedSampleCount = confirmedTrackCountSamples + 1;
+
+    const updatedAverage = (
+      averageConfirmedTrackCount * confirmedTrackCountSamples + confirmedTrackCount
+    ) / updatedSampleCount;
+
+    this.sceneContext = {
+      averageConfirmedTrackCount: updatedAverage,
+      confirmedTrackCountSamples: updatedSampleCount
+    };
+  }
+
+  /*
+   *
+   * Determines whether enough valid scene activity samples
+   * have been collected to consider the population estimate usable.
+   *
+   * @returns {boolean}
+   */
+  hasMinimumSceneActivity() {
+    return (
+      this.sceneContext.confirmedTrackCountSamples >=
+      TRACKER_CONFIG.MIN_SCENE_ACTIVITY_SAMPLES
+    );
   }
 
   /*
@@ -1203,7 +1259,11 @@ class InsDetTracker {
     const updatedTracks = [...this.tracks, ...newTracks];
     this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
 
-    // 5. Return aggregated tracked state snapshot
+    // 5. Update scene context using post-lifecycle track states
+    this.updateSceneContext();
+    console.log(this.sceneContext);
+
+    // 6. Return aggregated tracked state snapshot
     return this.getTrackedState(timestamp);
   }
 
