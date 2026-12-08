@@ -94,7 +94,8 @@ const TRACKER_CONFIG = {
   BACKUP_MATCH_DISTANCE_PX: 60,   // Velocity-direction alignment fallback threshold
 
   // Scene context
-  MIN_SCENE_ACTIVITY_SAMPLES: Math.ceil(TARGET_SAMPLING_FPS / 2)    // Require ½ s of measurements before starting to build scene context
+  MIN_SCENE_ACTIVITY_SAMPLES: Math.ceil(TARGET_SAMPLING_FPS / 2),    // Require ½ s of measurements before starting to build scene context
+  SCENE_INACTIVITY_THRESHOLD_MS: 2000                                // How long to smooth zero-frames over?
 };
 
 /**
@@ -1170,7 +1171,9 @@ class InsDetTracker {
     /** @type {Object} */
     this.sceneContext = {
       averageConfirmedTrackCount: 0,
-      confirmedTrackCountSamples: 0
+      averageSamples: 0,
+      warmupConfirmedTrackCountSamples: 0,
+      inactivityStartedAt: null,
     };
   }
 
@@ -1179,8 +1182,10 @@ class InsDetTracker {
    * using the current post-lifecycle track states.
    *
    * Zero-track samples are excluded.
+   *
+   * @param {number} [timestamp=performance.now()] - Timestamp of the frame
    */
-  updateSceneContext() {
+  updateSceneContext(timestamp = performance.now()) {
     const confirmedTrackCount = this.tracks.filter(track =>
       track.hasBeenConfirmed && (
         track.status === TrackStatus.CONFIRMED ||
@@ -1188,23 +1193,56 @@ class InsDetTracker {
       )
     ).length;
 
-    // Ignore samples where no confirmed objects are present
-    if (confirmedTrackCount === 0) {
+    const context = this.sceneContext;
+
+    if (confirmedTrackCount > 0) {
+      // Activity has returned. Clear the inactivity timer.
+      if (context.inactivityStartedAt !== null) {
+        context.inactivityStartedAt = null;
+        context.warmupConfirmedTrackCountSamples = 0;
+      }
+
+      // Update the running average using positive samples.
+      context.averageSamples += 1;
+
+      context.averageConfirmedTrackCount +=
+        (confirmedTrackCount - context.averageConfirmedTrackCount) /
+        context.averageSamples;
+
+      // Continue collecting warmup samples until the threshold is reached
+      if (!this.isSceneContextWarmedUp()) {
+        context.warmupConfirmedTrackCountSamples += 1;
+      }
+
       return;
     }
 
-    const { averageConfirmedTrackCount, confirmedTrackCountSamples } = this.sceneContext;
+    // No confirmed tracks. Only start tracking inactivity once warmed up.
+    if (!this.isSceneContextWarmedUp()) {
+      return;
+    }
 
-    const updatedSampleCount = confirmedTrackCountSamples + 1;
+    // Start measuring inactivity.
+    if (context.inactivityStartedAt === null) {
+      context.inactivityStartedAt = timestamp;
+      return;
+    }
 
-    const updatedAverage = (
-      averageConfirmedTrackCount * confirmedTrackCountSamples + confirmedTrackCount
-    ) / updatedSampleCount;
+    const inactivityDuration = timestamp - context.inactivityStartedAt;
 
-    this.sceneContext = {
-      averageConfirmedTrackCount: updatedAverage,
-      confirmedTrackCountSamples: updatedSampleCount
-    };
+    // Ignore zero samples during short inactivity.
+    if (
+      inactivityDuration < TRACKER_CONFIG.SCENE_INACTIVITY_THRESHOLD_MS
+    ) {
+      return;
+    }
+
+    // Sustained inactivity: include zero in the running average.
+    context.averageSamples += 1;
+
+    context.averageConfirmedTrackCount +=
+      (0 - context.averageConfirmedTrackCount) /
+      context.averageSamples;
   }
 
   /*
@@ -1214,9 +1252,9 @@ class InsDetTracker {
    *
    * @returns {boolean}
    */
-  hasMinimumSceneActivity() {
+  isSceneContextWarmedUp() {
     return (
-      this.sceneContext.confirmedTrackCountSamples >=
+      this.sceneContext.warmupConfirmedTrackCountSamples >=
       TRACKER_CONFIG.MIN_SCENE_ACTIVITY_SAMPLES
     );
   }
@@ -1260,7 +1298,7 @@ class InsDetTracker {
     this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
 
     // 5. Update scene context using post-lifecycle track states
-    this.updateSceneContext();
+    this.updateSceneContext(timestamp);
     console.log(this.sceneContext);
 
     // 6. Return aggregated tracked state snapshot
