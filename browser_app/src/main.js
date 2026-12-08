@@ -163,6 +163,52 @@ class Track {
   }
 
   /*
+   * Creates a sanitized historical representation of this track.
+   *
+   * Preserves identity and descriptive information while clearing
+   * operational tracking state.
+   *
+   * Does not modify the original Track instance
+   *
+   * @returns {Track} Historical track representation
+   */
+  toHistoricalTrack() {
+    return {
+      instanceId: this.instanceId,
+      status: TrackStatus.DELETED,
+
+      center: { ...this.center },
+
+      boundingBox: {
+        originX: 0,
+        originY: 0,
+        width: 0,
+        height: 0,
+        angle: 0
+      },
+
+      velocity: {
+        vx: 0,
+        vy: 0
+      },
+
+      history: [],
+
+      categoryHistory: { ...this.categoryHistory },
+      currentCategory: this.currentCategory,
+
+      lastDetectionConfidence: 0,
+      hasBeenConfirmed: this.hasBeenConfirmed,
+
+      createdAt: this.createdAt,
+      updatedAt: this.updatedAt,
+
+      consecutiveHits: 0,
+      consecutiveMisses: 0
+    };
+  }
+
+  /*
    * Appends a new observation, updates velocity, center, bounding box, and timestamps.
    * Maintains a maximum sliding history window of 5 observations.
    *
@@ -1167,6 +1213,7 @@ class InsDetTracker {
   constructor() {
     /** @type {Track[]} */
     this.tracks = [];
+    this.historicalTracks = [];
 
     /** @type {Object} */
     this.sceneContext = {
@@ -1260,6 +1307,60 @@ class InsDetTracker {
   }
 
   /*
+   * Stores eligible deleted tracks in historical storage.
+   *
+   * Storage capacity is estimated using the average confirmed
+   * track population from sceneContext.
+   *
+   * Tracks are grouped by their category signature, which consists
+   * of the sorted keys in categoryHistory.
+   *
+   * @param {Track[]} deletedTracks
+   */
+  storeDeletedTracks(deletedTracks) {
+    const capacity = Math.ceil(
+      this.sceneContext.averageConfirmedTrackCount
+    );
+
+    const getCategorySignature = track =>
+      JSON.stringify(Object.keys(track.categoryHistory).sort());
+
+    deletedTracks
+      .filter(track => track.hasBeenConfirmed)
+      .forEach(track => {
+        const historicalTrack = track.toHistoricalTrack();
+
+        const signature = getCategorySignature(historicalTrack);
+
+        const matchingSignatureTracks = this.historicalTracks.filter(
+          existingTrack =>
+            getCategorySignature(existingTrack) === signature
+        );
+
+        // Add the record if historical storage has available capacity.
+        if (matchingSignatureTracks.length < capacity) {
+          this.historicalTracks.push(historicalTrack);
+          return;
+        }
+
+        // Find the oldest record with the same category signature.
+        const oldestMatchingTrack = matchingSignatureTracks.reduce(
+          (oldest, candidate) =>
+            candidate.updatedAt < oldest.updatedAt
+              ? candidate
+              : oldest
+        );
+
+        const oldestIndex = this.historicalTracks.indexOf(
+          oldestMatchingTrack
+        );
+
+        // Replace the oldest matching record.
+        this.historicalTracks.splice(oldestIndex, 1, historicalTrack);
+      });
+  }
+
+  /*
    * Processes a single detection result payload, performs observation transformation,
    * matches observations against existing tracks, applies lifecycle state updates,
    * and purges deleted tracks.
@@ -1293,15 +1394,26 @@ class InsDetTracker {
       return new Track(id, observation);
     });
 
-    // 4. Update internal state array and purge DELETED tracks
+    // 4. Temporarily retain all tracks, including newly deleted tracks
     const updatedTracks = [...this.tracks, ...newTracks];
-    this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
+    this.tracks = updatedTracks;
 
     // 5. Update scene context using post-lifecycle track states
     this.updateSceneContext(timestamp);
-    console.log(this.sceneContext);
+    //console.log(this.sceneContext);
 
-    // 6. Return aggregated tracked state snapshot
+    // 6. Store eligible deleted tracks before removing them
+    const deletedTracks = updatedTracks.filter(
+      track => track.status === TrackStatus.DELETED
+    );
+
+    this.storeDeletedTracks(deletedTracks);
+    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${item.currentCategory} (${item.center.centerX},${item.center.centerY})`).join("\n"));
+
+    // 7. Remove deleted tracks from active tracking
+    this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
+
+    // 8. Return aggregated tracked state snapshot
     return this.getTrackedState(timestamp);
   }
 
