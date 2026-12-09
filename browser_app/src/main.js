@@ -95,7 +95,8 @@ const TRACKER_CONFIG = {
 
   // Scene context
   MIN_SCENE_ACTIVITY_SAMPLES: Math.ceil(TARGET_SAMPLING_FPS / 2),    // Require ½ s of measurements before starting to build scene context
-  SCENE_INACTIVITY_THRESHOLD_MS: 2000                                // How long to smooth zero-frames over?
+  SCENE_INACTIVITY_THRESHOLD_MS: 2000,                               // How long to smooth zero-frames over?
+  HISTORICAL_TRACK_RETENTION_MS: 10000                               // How long to keep past tracks in history?
 };
 
 /**
@@ -1307,6 +1308,18 @@ class InsDetTracker {
   }
 
   /*
+   * Retires historical tracks stored for too long
+   *
+   * @param {number} [timestamp=performance.now()] - Timestamp of the frame
+   */
+  expireHistoricalTracks(timestamp=performance.now()) {
+    this.historicalTracks = this.historicalTracks.filter(track =>
+      timestamp - track.updatedAt <=
+      TRACKER_CONFIG.HISTORICAL_TRACK_RETENTION_MS
+    );
+  }
+
+  /*
    * Stores eligible deleted tracks in historical storage.
    *
    * Storage capacity is estimated using the average confirmed
@@ -1408,12 +1421,15 @@ class InsDetTracker {
     );
 
     this.storeDeletedTracks(deletedTracks);
-    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${item.currentCategory} (${item.center.centerX},${item.center.centerY})`).join("\n"));
+    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${JSON.stringify(Object.keys(item.categoryHistory ?? {}))} (${item.center.centerX},${item.center.centerY})`).join("\n"));
 
     // 7. Remove deleted tracks from active tracking
     this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
 
-    // 8. Return aggregated tracked state snapshot
+    // 8. Remove stale deleted tracks from history
+    this.expireHistoricalTracks(timestamp);
+
+    // 9. Return aggregated tracked state snapshot
     return this.getTrackedState(timestamp);
   }
 
