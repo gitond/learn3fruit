@@ -1126,25 +1126,30 @@ function matchObservationsToTracks(existingTracks = [], newObservations = []) {
   trackPredictions.forEach(({ track, predictedCenter }) => {
     newObservations.forEach((observation, obsIndex) => {
       const distance = calculateDistance(predictedCenter, observation.center);
+      const isHistoricalTrack = track.status === TrackStatus.DELETED;
       const isExactCategoryMatch = track.currentCategory === observation.category;
-      const isHistoricalCategoryMatch = track.hasCategoryInHistory(observation.category);
+      const isHistoricalCategoryMatch = Object.hasOwn(track.categoryHistory, observation.category);
+
+      const hasAllowedCategoryMatch = isHistoricalTrack
+        ? isHistoricalCategoryMatch
+        : isExactCategoryMatch || isHistoricalCategoryMatch;
 
       let priorityTier = null;
 
-      // Tier 1a: Tight distance & Historical Category Match
-      if (distance <= TRACKER_CONFIG.TIGHT_MATCH_DISTANCE_PX && (isExactCategoryMatch || isHistoricalCategoryMatch)) {
+      // Tier 1: Tight distance & Historical Category Match
+      if (distance <= TRACKER_CONFIG.TIGHT_MATCH_DISTANCE_PX && hasAllowedCategoryMatch) {
         priorityTier = 1;
       }
-      // Tier 1b: Tight distance & Any New Category
-      else if (distance <= TRACKER_CONFIG.TIGHT_MATCH_DISTANCE_PX) {
+      // Tier 2: Tight distance & Any New Category (active tracks only)
+      else if (!isHistoricalTrack && distance <= TRACKER_CONFIG.TIGHT_MATCH_DISTANCE_PX) {
         priorityTier = 2;
       }
-      // Tier 2: Loose distance & Historical Category Match ONLY
-      else if (distance <= TRACKER_CONFIG.LOOSE_MATCH_DISTANCE_PX && (isExactCategoryMatch || isHistoricalCategoryMatch)) {
+      // Tier 3: Loose distance & Historical Category Match ONLY
+      else if (distance <= TRACKER_CONFIG.LOOSE_MATCH_DISTANCE_PX && hasAllowedCategoryMatch) {
         priorityTier = 3;
       }
-      // Tier 3: Backup distance (<= 60px) & Historical Category Match ONLY
-      else if (distance <= TRACKER_CONFIG.BACKUP_MATCH_DISTANCE_PX && (isExactCategoryMatch || isHistoricalCategoryMatch)) {
+      // Tier 4: Backup distance (<= 60px) & Historical Category Match ONLY
+      else if (distance <= TRACKER_CONFIG.BACKUP_MATCH_DISTANCE_PX && hasAllowedCategoryMatch) {
         priorityTier = 4;
       }
 
@@ -1212,6 +1217,8 @@ function generateInstanceId() {
  */
 class InsDetTracker {
   constructor() {
+    this.reservedHistoricalTrackIds = new Set();
+
     /** @type {Track[]} */
     this.tracks = [];
     this.historicalTracks = [];
@@ -1319,6 +1326,72 @@ class InsDetTracker {
     );
   }
 
+  reviveHistoricalTracks(unmatchedObservations) {
+    const availableHistoricalTracks = this.historicalTracks.filter(
+      track => !this.reservedHistoricalTrackIds.has(track.instanceId)
+    );
+
+    const matchResult = matchObservationsToTracks(
+      availableHistoricalTracks,
+      unmatchedObservations
+    );
+
+    const revivedTracks = matchResult.matches.map(
+      ({ track: historicalTrack, observation }) => {
+        // Reserve this historical identity while revival is tentative.
+        this.reservedHistoricalTrackIds.add(
+          historicalTrack.instanceId
+        );
+
+        // Initialize a normal tentative Track using the original identity.
+        const revivedTrack = new Track(
+          historicalTrack.instanceId,
+          observation
+        );
+
+        // Restore the historical category counts and include this observation.
+        revivedTrack.categoryHistory = {
+          ...historicalTrack.categoryHistory
+        };
+
+        revivedTrack.categoryHistory[observation.category] =
+          (revivedTrack.categoryHistory[observation.category] || 0) + 1;
+
+        // Restore the original creation time.
+        revivedTrack.createdAt = historicalTrack.createdAt;
+
+        return revivedTrack;
+      }
+    );
+
+    return {
+      revivedTracks,
+      unmatchedObservations: matchResult.unmatchedObservations
+    };
+  }
+
+  resolveHistoricalReservations(tracks) {
+    tracks
+      .filter(track =>
+        this.reservedHistoricalTrackIds.has(track.instanceId)
+      ).forEach(track => {
+        if (track.status === TrackStatus.CONFIRMED) {
+          // Revival succeeded: permanently consume the historical record.
+          this.historicalTracks = this.historicalTracks.filter(
+            historicalTrack =>
+              historicalTrack.instanceId !== track.instanceId
+          );
+
+          this.reservedHistoricalTrackIds.delete(track.instanceId);
+        } else if (track.status === TrackStatus.DELETED) {
+          // Revival failed: release the reservation but retain history.
+          this.reservedHistoricalTrackIds.delete(track.instanceId);
+        }
+      });
+  }
+
+
+
   /*
    * Stores eligible deleted tracks in historical storage.
    *
@@ -1401,35 +1474,46 @@ class InsDetTracker {
       track.markMiss();
     });
 
-    // C. Instantiate new TENTATIVE tracks for unmatched observations
-    const newTracks = matchResult.unmatchedObservations.map(observation => {
-      const id = generateInstanceId();
-      return new Track(id, observation);
-    });
+    // C. Dealing with initial unmatched observations
+    // C.1 Try to recover identities from historical tracks before creating entirely new tentative tracks.
+    const historicalMatchResult = this.reviveHistoricalTracks(
+      matchResult.unmatchedObservations
+    );
 
-    // 4. Temporarily retain all tracks, including newly deleted tracks
-    const updatedTracks = [...this.tracks, ...newTracks];
-    this.tracks = updatedTracks;
+    // C.2 Create new identities only for observations that remain unmatched.
+    const newTracks = historicalMatchResult.unmatchedObservations.map(
+      observation => {
+        const id = generateInstanceId();
+        return new Track(id, observation);
+      }
+    );
 
-    // 5. Update scene context using post-lifecycle track states
-    this.updateSceneContext(timestamp);
-    //console.log(this.sceneContext);
+    // 4. Combine revived and genuinely new tracks.
+    const updatedTracks = [...this.tracks, ...historicalMatchResult.revivedTracks, ...newTracks];
+
+    // 5. Resolve any historical reservations before removing deleted tracks
+    this.resolveHistoricalReservations(updatedTracks);
 
     // 6. Store eligible deleted tracks before removing them
     const deletedTracks = updatedTracks.filter(
       track => track.status === TrackStatus.DELETED
     );
 
-    this.storeDeletedTracks(deletedTracks);
-    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${JSON.stringify(Object.keys(item.categoryHistory ?? {}))} (${item.center.centerX},${item.center.centerY})`).join("\n"));
-
     // 7. Remove deleted tracks from active tracking
     this.tracks = updatedTracks.filter(track => track.status !== TrackStatus.DELETED);
 
-    // 8. Remove stale deleted tracks from history
+    // 8. Update scene context using post-lifecycle track states
+    this.updateSceneContext(timestamp);
+    //console.log(this.sceneContext);
+
+    // 9. Selected deleted tracks to history
+    this.storeDeletedTracks(deletedTracks);
+    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${JSON.stringify(Object.keys(item.categoryHistory ?? {}))} (${item.center.centerX},${item.center.centerY})`).join("\n"));
+
+    // 10. Remove stale deleted tracks from history
     this.expireHistoricalTracks(timestamp);
 
-    // 9. Return aggregated tracked state snapshot
+    // 11. Return aggregated tracked state snapshot
     return this.getTrackedState(timestamp);
   }
 
