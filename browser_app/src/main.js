@@ -941,8 +941,12 @@ function runWebcamFrameInference() {
     const trackSummaries = trackerOutput.tracks.map(t => `${t.instanceId} [${t.currentCategory}]: ${t.status}`).join(' | ');
     console.log(`[InsDetTracker] Active tracks: ${trackSummaries}`);
   }
+  /*
+  // Detection results vs tracker state
+  console.log(detectionResult);
+  console.log(tracker);
+  console.log("TRACKS IN STATE OUTSIDE THE TRACKER:", tracker.tracks.map(t => ({ id: t.instanceId, status: t.status, category: t.currentCategory, missingFrames: t.consecutiveMisses })));
   */
-
 
   // Visual output
   renderDetectionResult(
@@ -1508,7 +1512,6 @@ class InsDetTracker {
 
     // 9. Selected deleted tracks to history
     this.storeDeletedTracks(deletedTracks);
-    console.log(this.historicalTracks.map((item, i) => `[${i}]: @${item.updatedAt} ${item.instanceId} ${JSON.stringify(Object.keys(item.categoryHistory ?? {}))} (${item.center.centerX},${item.center.centerY})`).join("\n"));
 
     // 10. Remove stale deleted tracks from history
     this.expireHistoricalTracks(timestamp);
